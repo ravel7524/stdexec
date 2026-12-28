@@ -541,6 +541,33 @@ TEST_CASE("tasks that a task on static_thread_pool schedules run in parallel wit
 
 namespace
 {
+  struct negative_node_numa_policy
+  {
+    [[nodiscard]]
+    constexpr auto num_nodes() const noexcept -> std::size_t
+    {
+      return 1;
+    }
+
+    [[nodiscard]]
+    constexpr auto num_cpus(int) const noexcept -> std::size_t
+    {
+      return 2;
+    }
+
+    [[nodiscard]]
+    auto bind_to_node(int) const noexcept -> int
+    {
+      return 0;
+    }
+
+    [[nodiscard]]
+    constexpr auto thread_index_to_node(std::size_t) const noexcept -> int
+    {
+      return -2;
+    }
+  };
+
   struct constrained_bulk_probe_task : exec::_pool::_task_base
   {
     std::latch*            done_;
@@ -563,6 +590,15 @@ namespace
     }
   };
 }  // namespace
+
+TEST_CASE("static_thread_pool handles negative NUMA node IDs without hanging",
+          "[types][static_thread_pool]")
+{
+  exec::static_thread_pool pool{2, {}, exec::numa_policy{negative_node_numa_policy{}}};
+  auto [v] =
+    ex::sync_wait(ex::schedule(pool.get_scheduler()) | ex::then([] { return 19; })).value();
+  CHECK(v == 19);
+}
 
 TEST_CASE("static_thread_pool::bulk_enqueue honors NUMA constraints and empty-match fallback",
           "[types][static_thread_pool]")

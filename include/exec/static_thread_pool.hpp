@@ -619,14 +619,20 @@ namespace experimental::execution
         }
       };
 
+      struct _numa_node_range
+      {
+        int         numa_node;
+        std::size_t begin;
+        std::size_t count;
+      };
+
       std::vector<_thread_index_by_numa_node> thread_index_by_numa_node_;
+      std::vector<_numa_node_range>           numa_node_ranges_;
 
       [[nodiscard]]
-      auto num_threads(int numa) const noexcept -> std::size_t;
+      static auto is_node_eligible(int node, nodemask const & constraints) noexcept -> bool;
       [[nodiscard]]
-      auto num_threads(nodemask constraints) const noexcept -> std::size_t;
-      [[nodiscard]]
-      auto get_thread_index(int numa, std::size_t index) const noexcept -> std::size_t;
+      auto num_threads(nodemask const & constraints) const noexcept -> std::size_t;
       auto
       random_thread_index_with_constraints(nodemask const & contraints) noexcept -> std::size_t;
     };
@@ -655,6 +661,19 @@ namespace experimental::execution
       }
 
       std::ranges::sort(thread_index_by_numa_node_);
+      for (std::size_t i = 0; i < thread_index_by_numa_node_.size();)
+      {
+        int const   node = thread_index_by_numa_node_[i].numa_node;
+        std::size_t j    = i + 1;
+        while (j < thread_index_by_numa_node_.size()
+               && thread_index_by_numa_node_[j].numa_node == node)
+        {
+          ++j;
+        }
+        numa_node_ranges_.push_back(
+          _numa_node_range{.numa_node = node, .begin = i, .count = j - i});
+        i = j;
+      }
       std::vector<_workstealing_victim> victims{};
       for (auto& state: thread_states_)
       {
@@ -728,44 +747,34 @@ namespace experimental::execution
       this->enqueue(*get_remote_queue(), task, constraints);
     }
 
-    inline auto _static_thread_pool::num_threads(int numa) const noexcept -> std::size_t
+    inline auto
+    _static_thread_pool::is_node_eligible(int node, nodemask const & constraints) noexcept -> bool
     {
-      _thread_index_by_numa_node key{.numa_node = numa, .thread_index = 0};
-      auto                       it = std::ranges::lower_bound(thread_index_by_numa_node_, key);
-      if (it == thread_index_by_numa_node_.end())
+      if (node < 0)
       {
-        return 0;
+        return false;
       }
-      auto it_end = std::ranges::upper_bound(it, thread_index_by_numa_node_.end(), key);
-      return static_cast<std::size_t>(std::distance(it, it_end));
-    }
-
-    inline auto _static_thread_pool::num_threads(nodemask constraints) const noexcept -> std::size_t
-    {
-      std::size_t const n_nodes = static_cast<unsigned>(thread_index_by_numa_node_.back().numa_node
-                                                        + 1);
-      std::size_t       n_threads = 0;
-      for (std::size_t node_index = 0; node_index < n_nodes; ++node_index)
+#if STDEXEC_ENABLE_NUMA
+      if (static_cast<std::size_t>(node) >= sizeof(::nodemask_t) * 8)
       {
-        if (!constraints[node_index])
-        {
-          continue;
-        }
-
-        n_threads += num_threads(static_cast<int>(node_index));
+        return false;
       }
-      return n_threads;
+#endif
+      return constraints[static_cast<std::size_t>(node)];
     }
 
     inline auto
-    _static_thread_pool::get_thread_index(int node_index, std::size_t thread_index) const noexcept
-      -> std::size_t
+    _static_thread_pool::num_threads(nodemask const & constraints) const noexcept -> std::size_t
     {
-      _thread_index_by_numa_node key{.numa_node = node_index, .thread_index = 0};
-      auto                       it = std::ranges::lower_bound(thread_index_by_numa_node_, key);
-      STDEXEC_ASSERT(it != thread_index_by_numa_node_.end());
-      std::advance(it, thread_index);
-      return it->thread_index;
+      std::size_t n_threads = 0;
+      for (auto const & range: numa_node_ranges_)
+      {
+        if (is_node_eligible(range.numa_node, constraints))
+        {
+          n_threads += range.count;
+        }
+      }
+      return n_threads;
     }
 
     inline auto
@@ -774,25 +783,29 @@ namespace experimental::execution
     {
       thread_local std::uint64_t start_index{std::uint64_t(std::random_device{}())};
       start_index += 1;
-      std::size_t const n_threads    = num_threads(constraints);
-      std::size_t       target_index = start_index % (n_threads == 0 ? thread_count_ : n_threads);
-      if (n_threads != 0)
+      if (numa_node_ranges_.size() == 1)
       {
-        for (std::size_t node_index = 0; node_index < numa_.num_nodes(); ++node_index)
-        {
-          if (!constraints[node_index])
-          {
-            continue;
-          }
-          std::size_t node_threads = num_threads(static_cast<int>(node_index));
-          if (target_index < node_threads)
-          {
-            return get_thread_index(static_cast<int>(node_index), target_index);
-          }
-          target_index -= node_threads;
-        }
+        return static_cast<std::size_t>(start_index % thread_count_);
       }
-      return target_index;
+      std::size_t const n_threads = num_threads(constraints);
+      if (n_threads == 0)
+      {
+        return static_cast<std::size_t>(start_index % thread_count_);
+      }
+      std::size_t target_index = static_cast<std::size_t>(start_index % n_threads);
+      for (auto const & range: numa_node_ranges_)
+      {
+        if (!is_node_eligible(range.numa_node, constraints))
+        {
+          continue;
+        }
+        if (target_index < range.count)
+        {
+          return thread_index_by_numa_node_[range.begin + target_index].thread_index;
+        }
+        target_index -= range.count;
+      }
+      return static_cast<std::size_t>(start_index % thread_count_);
     }
 
     inline void _static_thread_pool::enqueue(_remote_queue&   queue,
@@ -804,8 +817,7 @@ namespace experimental::execution
       std::size_t    idx           = correct_queue->index_;
       if (idx < thread_states_.size())
       {
-        auto this_node = static_cast<std::size_t>(thread_states_[idx]->numa_node());
-        if (constraints[this_node])
+        if (is_node_eligible(thread_states_[idx]->numa_node(), constraints))
         {
           thread_states_[idx]->push_local(task);
           return;
@@ -858,8 +870,7 @@ namespace experimental::execution
       std::size_t const    idx           = correct_queue->index_;
       if (idx < thread_states_.size())
       {
-        auto this_node = static_cast<std::size_t>(thread_states_[idx]->numa_node());
-        if (constraints[this_node])
+        if (is_node_eligible(thread_states_[idx]->numa_node(), constraints))
         {
           thread_states_[idx]->push_local(std::move(tasks));
           return;
@@ -868,7 +879,7 @@ namespace experimental::execution
 
       auto const is_eligible = [&](_thread_index_by_numa_node const & thread) noexcept -> bool
       {
-        return constraints[static_cast<std::size_t>(thread.numa_node)];
+        return is_node_eligible(thread.numa_node, constraints);
       };
       // Share the tasks among the threads that the constraints allow or, as enqueue()
       // does, among all threads if the constraints allow none.
