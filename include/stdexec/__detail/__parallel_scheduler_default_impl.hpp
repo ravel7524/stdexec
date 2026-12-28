@@ -30,6 +30,8 @@ import stdexec;
 #  include "__parallel_scheduler_replacement_api.hpp"
 #  include "__schedulers.hpp"
 #  include "__senders.hpp"
+#  include "__spin_loop_pause.hpp"
+#  include "__this_thread.hpp"
 #  include "__utility.hpp"
 
 // TODO: maybe these belong in the GMF?
@@ -350,24 +352,65 @@ namespace STDEXEC::__parallel_scheduler_default_impl
     //! factory to create one.
     auto __get_current_instance() -> std::shared_ptr<_Interface>
     {
-      // If we have a valid instance, return it.
-      __acquire_instance_lock();
-      auto __rcvr = __instance_;
-      __release_instance_lock();
-      if (__rcvr)
+      while (true)
       {
-        return __rcvr;
+        __acquire_instance_lock();
+        if (__instance_)
+        {
+          auto __rcvr = __instance_;
+          __release_instance_lock();
+          return __rcvr;
+        }
+        if (__creating_)
+        {
+          // Avoid self-deadlock if a backend factory re-enters on the same thread.
+          bool const __self_reentry = (__creator_tag_ == __this_thread_tag());
+          __release_instance_lock();
+          if (__self_reentry)
+          {
+            return nullptr;
+          }
+          STDEXEC::__this_thread::__yield();
+          continue;
+        }
+        __creating_            = true;
+        __creator_tag_         = __this_thread_tag();
+        auto const __factory   = __factory_.load(__std::memory_order_relaxed);
+        auto const __start_gen = __generation_;
+        __release_instance_lock();
+
+        struct __creating_guard
+        {
+          __instance_data* __self_;
+          bool             __armed_ = true;
+
+          ~__creating_guard() noexcept
+          {
+            if (__armed_)
+            {
+              __self_->__acquire_instance_lock();
+              __self_->__creating_    = false;
+              __self_->__creator_tag_ = nullptr;
+              __self_->__release_instance_lock();
+            }
+          }
+        } __guard{this};
+
+        auto __new_instance = __factory();
+
+        __acquire_instance_lock();
+        __guard.__armed_ = false;
+        __creating_      = false;
+        __creator_tag_   = nullptr;
+        if (!__instance_ && __generation_ == __start_gen)
+        {
+          __instance_ = __new_instance;
+        }
+        auto __result = __instance_;
+        __release_instance_lock();
+        // Any discarded __new_instance is destroyed outside the spinlock.
+        return __result;
       }
-
-      // Otherwise, create a new instance using the factory. Note: we are
-      // lazy-loading the instance to avoid creating it if it is not needed.
-      auto __new_instance = __factory_.load(__std::memory_order_relaxed)();
-
-      // Store the newly created instance.
-      __acquire_instance_lock();
-      __instance_ = __new_instance;
-      __release_instance_lock();
-      return __new_instance;
     }
 
     //! Set `__new_factory` as the new factory for `_Interface` and return the
@@ -375,23 +418,32 @@ namespace STDEXEC::__parallel_scheduler_default_impl
     auto __set_backend_factory(__parallel_scheduler_backend_factory_t __new_factory)
       -> __parallel_scheduler_backend_factory_t
     {
-      // Replace the factory, keeping track of the old one.
-      auto __old_factory = __factory_.exchange(__new_factory);
-      // Create a new instance with the new factory.
+      // Construct outside the lock for strong exception safety: if the factory
+      // throws, neither __factory_ nor __instance_ is modified.
       auto __new_instance = __new_factory();
-      // Replace the current instance with the new one.
       __acquire_instance_lock();
-      auto __old_instance = std::exchange(__instance_, __new_instance);
+      auto __old_factory = __factory_.exchange(__new_factory, __std::memory_order_acq_rel);
+      ++__generation_;
+      auto __old_instance = std::exchange(__instance_, std::move(__new_instance));
       __release_instance_lock();
-      // Make sure to delete the old instance after releasing the lock.
+      // Destroy the old instance after releasing the lock.
       __old_instance.reset();
       return __old_factory;
     }
 
    private:
     __std::atomic<bool>                                   __instance_locked_{false};
+    bool                                                  __creating_{false};
+    std::size_t                                           __generation_{0};
+    void const *                                          __creator_tag_{nullptr};
     std::shared_ptr<_Interface>                           __instance_{nullptr};
     __std::atomic<__parallel_scheduler_backend_factory_t> __factory_{__default_factory};
+
+    static auto __this_thread_tag() noexcept -> void const *
+    {
+      thread_local char __tag{};
+      return &__tag;
+    }
 
     //! The default factory returns an instance of `_Impl`.
     static auto __default_factory() -> std::shared_ptr<_Interface>
@@ -399,15 +451,18 @@ namespace STDEXEC::__parallel_scheduler_default_impl
       return std::make_shared<_Impl>();
     }
 
-    void __acquire_instance_lock()
+    void __acquire_instance_lock() noexcept
     {
       while (__instance_locked_.exchange(true, __std::memory_order_acquire))
       {
-        // Spin until we acquire the lock.
+        while (__instance_locked_.load(__std::memory_order_relaxed))
+        {
+          STDEXEC::__spin_loop_pause();
+        }
       }
     }
 
-    void __release_instance_lock()
+    void __release_instance_lock() noexcept
     {
       __instance_locked_.store(false, __std::memory_order_release);
     }

@@ -30,7 +30,9 @@ import std;
 #else
 #  include <atomic>
 #  include <chrono>
+#  include <condition_variable>
 #  include <memory>
+#  include <mutex>
 #  include <stdexcept>
 #  include <thread>
 #endif
@@ -1071,4 +1073,119 @@ TEST_CASE("the receiver proxy answers get_allocator only if the receiver has an 
   REQUIRE(backend->byte_alloc_);
 
   (void) scr::set_parallel_scheduler_backend(old_factory);
+}
+
+TEST_CASE("parallel_scheduler __instance_data serializes cold start and preserves replacement",
+          "[scheduler][parallel_scheduler]")
+{
+  struct gate_t
+  {
+    std::mutex              mut;
+    std::condition_variable cv;
+    int                     entered = 0;
+    bool                    release = false;
+    std::atomic<int>        created{0};
+  };
+
+  static gate_t* g = nullptr;
+
+  struct tagged_backend : my_inline_scheduler_backend_impl
+  {
+    explicit tagged_backend(int id = 0)
+      : id_(id)
+    {}
+
+    int id_;
+  };
+
+  struct blocking_backend : tagged_backend
+  {
+    blocking_backend()
+      : tagged_backend(1)
+    {
+      int const        n = ++g->created;
+      std::unique_lock lk{g->mut};
+      ++g->entered;
+      g->cv.notify_all();
+      if (n == 1)
+      {
+        g->cv.wait(lk, [] { return g->release; });
+      }
+    }
+  };
+
+  SECTION("concurrent cold start creates exactly one singleton")
+  {
+    gate_t gate;
+    g = &gate;
+    ex::__parallel_scheduler_default_impl::__instance_data<scr::parallel_scheduler_backend,
+                                                           blocking_backend>
+                                                     data;
+    std::shared_ptr<scr::parallel_scheduler_backend> r1;
+    std::shared_ptr<scr::parallel_scheduler_backend> r2;
+
+    std::thread t1([&] { r1 = data.__get_current_instance(); });
+    {
+      std::unique_lock lk{gate.mut};
+      gate.cv.wait(lk, [&] { return gate.entered >= 1; });
+    }
+    std::thread t2([&] { r2 = data.__get_current_instance(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    {
+      std::lock_guard lk{gate.mut};
+      gate.release = true;
+      gate.cv.notify_all();
+    }
+    t1.join();
+    t2.join();
+
+    REQUIRE(r1.get() == r2.get());
+    CHECK(gate.created.load() == 1);
+  }
+
+  SECTION("slow cold start does not clobber concurrent backend replacement")
+  {
+    gate_t gate;
+    g = &gate;
+    ex::__parallel_scheduler_default_impl::__instance_data<scr::parallel_scheduler_backend,
+                                                           blocking_backend>
+                                                     data;
+    std::shared_ptr<scr::parallel_scheduler_backend> r1;
+
+    std::thread t1([&] { r1 = data.__get_current_instance(); });
+    {
+      std::unique_lock lk{gate.mut};
+      gate.cv.wait(lk, [&] { return gate.entered >= 1; });
+    }
+    (void) data.__set_backend_factory([]() -> std::shared_ptr<scr::parallel_scheduler_backend>
+                                      { return std::make_shared<tagged_backend>(99); });
+    {
+      std::lock_guard lk{gate.mut};
+      gate.release = true;
+      gate.cv.notify_all();
+    }
+    t1.join();
+
+    auto cur = data.__get_current_instance();
+    REQUIRE(cur != nullptr);
+    CHECK(static_cast<tagged_backend*>(cur.get())->id_ == 99);
+  }
+
+#if !STDEXEC_NO_STDCPP_EXCEPTIONS()
+  SECTION("throwing __set_backend_factory preserves previous factory and instance")
+  {
+    ex::__parallel_scheduler_default_impl::__instance_data<scr::parallel_scheduler_backend,
+                                                           tagged_backend>
+      data;
+    (void) data.__set_backend_factory([]() -> std::shared_ptr<scr::parallel_scheduler_backend>
+                                      { return std::make_shared<tagged_backend>(7); });
+    auto before = data.__get_current_instance();
+    CHECK_THROWS_AS(data.__set_backend_factory(
+                      []() -> std::shared_ptr<scr::parallel_scheduler_backend>
+                      { throw std::runtime_error("boom"); }),
+                    std::runtime_error);
+    auto after = data.__get_current_instance();
+    CHECK(before.get() == after.get());
+  }
+#endif
 }
