@@ -522,4 +522,101 @@ namespace
     }
   }
 #endif  // !STDEXEC_NO_STDCPP_EXCEPTIONS()
+
+  struct empty_chunk_domain
+  {
+    template <exec::sender_for<ex::bulk_chunked_t> Sndr, class Env>
+    [[nodiscard]]
+    auto transform_sender(ex::set_value_t, Sndr sndr, Env const &) const
+    {
+      auto& [tag, data, child] = sndr;
+      auto& [pol, shape, fn]   = data;
+      return ex::then(std::move(child),
+                      [shape, fn = std::move(fn)](auto&&... args) mutable noexcept
+                      {
+                        // Simulate a backend that forwards empty chunks [k, k) or [0, 0).
+                        fn(size_t{0}, shape, args...);
+                        if (shape > 0)
+                        {
+                          fn(shape, shape, args...);
+                        }
+                      });
+    }
+  };
+
+  TEST_CASE("task_scheduler clamps negative bulk shapes and skips empty ranges",
+            "[scheduler][task_scheduler]")
+  {
+    exec::single_thread_context ctx;
+    ex::task_scheduler          sched{ctx.get_scheduler()};
+
+    auto check_policy = [&](auto policy)
+    {
+      for (int shape: {-5, -1, 0})
+      {
+        int calls = 0;
+
+        auto [v1] = ex::sync_wait(
+                      ex::on(sched,
+                             ex::just(11)
+                               | ex::bulk(policy, shape, [&](size_t, int&) noexcept { ++calls; })))
+                      .value();
+        CHECK(v1 == 11);
+        CHECK(calls == 0);
+
+        auto [v2] = ex::sync_wait(
+                      ex::on(sched,
+                             ex::just(22)
+                               | ex::bulk_chunked(policy,
+                                                  shape,
+                                                  [&](size_t, size_t, int&) noexcept { ++calls; })))
+                      .value();
+        CHECK(v2 == 22);
+        CHECK(calls == 0);
+
+        auto [v3] =
+          ex::sync_wait(
+            ex::on(sched,
+                   ex::just(33)
+                     | ex::bulk_unchunked(policy, shape, [&](size_t, int&) noexcept { ++calls; })))
+            .value();
+        CHECK(v3 == 33);
+        CHECK(calls == 0);
+      }
+    };
+
+    check_policy(ex::seq);
+    check_policy(ex::unseq);
+    check_policy(ex::par);
+    check_policy(ex::par_unseq);
+
+    // Verify __apply_bulk_execute skips empty [k, k) / shape==0 callbacks from wrapped schedulers.
+    ex::task_scheduler empty_sched{dummy_scheduler<empty_chunk_domain>{}};
+    {
+      int calls = 0;
+      auto [v] =
+        ex::sync_wait(
+          ex::on(empty_sched,
+                 ex::just(44)
+                   | ex::bulk_chunked(ex::seq, 0, [&](size_t, size_t, int&) noexcept { ++calls; })))
+          .value();
+      CHECK(v == 44);
+      CHECK(calls == 0);
+    }
+    {
+      int calls = 0;
+      auto [v]  = ex::sync_wait(ex::on(empty_sched,
+                                      ex::just(55)
+                                        | ex::bulk_chunked(ex::par,
+                                                           4,
+                                                           [&](size_t b, size_t e, int&) noexcept
+                                                           {
+                                                             CHECK(b < e);
+                                                             ++calls;
+                                                           })))
+                   .value();
+      CHECK(v == 55);
+      CHECK(calls == 1);
+    }
+  }
 }  // namespace

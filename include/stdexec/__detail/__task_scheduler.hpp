@@ -509,6 +509,10 @@ namespace STDEXEC
     {
       return [=, &__fn](auto& __args)
       {
+        if (__shape == 0)
+        {
+          return;
+        }
         // If we are not parallelizing, we need to run all the iterations
         // sequentially.
         size_t const __increments = _Parallelize ? 1 : __shape;
@@ -537,8 +541,16 @@ namespace STDEXEC
       constexpr void operator()(_As&... __as) const  //
         noexcept(__nothrow_callable<_Fn&, size_t, size_t, _As&...>)
       {
+        if (__shape_ == 0)
+        {
+          return;
+        }
         if constexpr (_Parallelize)
         {
+          if (__begin_ == __end_)
+          {
+            return;
+          }
           __fn_(__begin_, __end_, __as...);
         }
         else
@@ -698,12 +710,15 @@ namespace STDEXEC
       {
         auto& [__tag, __data, __child] = __sndr_;
         auto& [__pol, __shape, __fn]   = __data;
+        using __shape_t                = std::remove_cvref_t<decltype(__shape)>;
+        size_t const __clamped_shape   = __shape_t{} < __shape ? static_cast<size_t>(__shape)
+                                                               : size_t{0};
         return __bulk_opstate<decltype(__tag),
                               decltype(__pol),
                               decltype(__child),
                               decltype(__fn),
                               _Rcvr>{std::move(__child),
-                                     static_cast<size_t>(__shape),
+                                     __clamped_shape,
                                      std::move(__fn),
                                      std::move(__rcvr),
                                      std::move(__attrs_.__sched_.__backend_)};
