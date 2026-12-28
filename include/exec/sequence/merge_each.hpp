@@ -177,16 +177,17 @@ namespace experimental::execution
         {
           // We are the first child to complete with an error, so we must save
           // the error. (Any subsequent errors are ignored.)
-          if constexpr (noexcept(__error_storage_->template emplace<_Error>(
+          using __error_t = __decay_t<_Error>;
+          if constexpr (noexcept(__error_storage_->template emplace<__error_t>(
                           static_cast<_Error&&>(__error))))
           {
-            __error_storage_->template emplace<_Error>(static_cast<_Error&&>(__error));
+            __error_storage_->template emplace<__error_t>(static_cast<_Error&&>(__error));
           }
           else
           {
             STDEXEC_TRY
             {
-              __error_storage_->template emplace<_Error>(static_cast<_Error&&>(__error));
+              __error_storage_->template emplace<__error_t>(static_cast<_Error&&>(__error));
             }
             STDEXEC_CATCH_ALL
             {
@@ -537,8 +538,8 @@ namespace experimental::execution
       void set_error(_Error&& __error) noexcept
       {
         auto __op = __op_;
-        STDEXEC::set_stopped(static_cast<_NestedValueReceiver&&>(__nested_value_op_->__rcvr_));
         __op->store_error(static_cast<_Error&&>(__error));
+        STDEXEC::set_stopped(static_cast<_NestedValueReceiver&&>(__nested_value_op_->__rcvr_));
         __op->nested_value_break();
       }
 

@@ -34,8 +34,10 @@
 
 #include <array>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 using namespace std::chrono_literals;
 using namespace exec;
@@ -650,4 +652,261 @@ namespace
     auto merged    = exec::merge_each(exec::iterate(std::array{dependent}));
     STATIC_REQUIRE(ex::dependent_sender<decltype(merged)>);
   }
+
+  struct opstate_owned_string_error_sender
+  {
+    using sender_concept = ex::sender_tag;
+    using completion_signatures =
+      ex::completion_signatures<ex::set_value_t(int), ex::set_error_t(std::string)>;
+
+    template <class Receiver>
+    struct operation
+    {
+      Receiver    rcvr_;
+      std::string err_{"opstate-owned-heap-allocated-error-payload-for-uaf-test"};
+
+      ~operation()
+      {
+        err_ = "POISONED-AFTER-DESTRUCTION";
+      }
+
+      void start() & noexcept
+      {
+        ex::set_error(static_cast<Receiver&&>(rcvr_), static_cast<std::string&&>(err_));
+      }
+    };
+
+    template <class Receiver>
+    auto connect(Receiver rcvr) && noexcept -> operation<Receiver>
+    {
+      return {static_cast<Receiver&&>(rcvr)};
+    }
+  };
+
+  struct lvalue_int_error_sender
+  {
+    using sender_concept = ex::sender_tag;
+    using completion_signatures =
+      ex::completion_signatures<ex::set_value_t(int), ex::set_error_t(int)>;
+
+    template <class Receiver>
+    struct operation
+    {
+      Receiver rcvr_;
+      int      err_{42};
+
+      void start() & noexcept
+      {
+        ex::set_error(static_cast<Receiver&&>(rcvr_), err_);
+      }
+    };
+
+    template <class Receiver>
+    auto connect(Receiver rcvr) && noexcept -> operation<Receiver>
+    {
+      return {static_cast<Receiver&&>(rcvr)};
+    }
+  };
+
+  struct destroying_next_state
+  {
+    std::string        got_str_{};
+    int                got_int_{0};
+    std::exception_ptr got_eptr_{};
+    bool               completed_{false};
+  };
+
+  template <class ItemSender>
+  struct destroying_next_sender
+  {
+    using sender_concept        = ex::sender_tag;
+    using completion_signatures = ex::completion_signatures<ex::set_value_t(), ex::set_stopped_t()>;
+
+    ItemSender             item_;
+    destroying_next_state* state_;
+
+    template <class NextRcvr>
+    struct op
+    {
+      struct item_rcvr
+      {
+        using receiver_concept = ex::receiver_tag;
+        op* self_;
+
+        template <class... Vs>
+        void set_value(Vs&&...) noexcept
+        {
+          auto* s = self_;
+          s->item_op_.reset();
+          ex::set_value(std::move(s->next_rcvr_));
+        }
+
+        void set_error(std::string err) noexcept
+        {
+          auto* s             = self_;
+          s->state_->got_str_ = std::move(err);
+          s->item_op_.reset();
+          ex::set_value(std::move(s->next_rcvr_));
+        }
+
+        void set_error(int err) noexcept
+        {
+          auto* s             = self_;
+          s->state_->got_int_ = err;
+          s->item_op_.reset();
+          ex::set_value(std::move(s->next_rcvr_));
+        }
+
+        void set_error(std::exception_ptr ep) noexcept
+        {
+          auto* s              = self_;
+          s->state_->got_eptr_ = std::move(ep);
+          s->item_op_.reset();
+          ex::set_value(std::move(s->next_rcvr_));
+        }
+
+        template <class E>
+        void set_error(E&&) noexcept
+        {
+          auto* s = self_;
+          s->item_op_.reset();
+          ex::set_value(std::move(s->next_rcvr_));
+        }
+
+        void set_stopped() noexcept
+        {
+          auto* s = self_;
+          s->item_op_.reset();
+          ex::set_stopped(std::move(s->next_rcvr_));
+        }
+
+        auto get_env() const noexcept -> ex::env<>
+        {
+          return {};
+        }
+      };
+
+      using item_op_t = ex::connect_result_t<ItemSender, item_rcvr>;
+
+      NextRcvr                   next_rcvr_;
+      ItemSender                 item_;
+      destroying_next_state*     state_;
+      std::unique_ptr<item_op_t> item_op_{};
+
+      void start() & noexcept
+      {
+        item_op_.reset(new item_op_t(ex::connect(std::move(item_), item_rcvr{this})));
+        ex::start(*item_op_);
+      }
+    };
+
+    template <class NextRcvr>
+    auto connect(NextRcvr rcvr) && -> op<NextRcvr>
+    {
+      return {std::move(rcvr), std::move(item_), state_, nullptr};
+    }
+  };
+
+  struct destroying_sequence_receiver
+  {
+    using receiver_concept = ex::receiver_tag;
+    destroying_next_state* state_;
+
+    template <ex::sender Item>
+    auto set_next(Item&& item) & noexcept -> destroying_next_sender<std::decay_t<Item>>
+    {
+      return {static_cast<Item&&>(item), state_};
+    }
+
+    void set_value() noexcept
+    {
+      state_->completed_ = true;
+    }
+
+    void set_error(auto&&) noexcept
+    {
+      state_->completed_ = true;
+    }
+
+    void set_stopped() noexcept
+    {
+      state_->completed_ = true;
+    }
+
+    auto get_env() const noexcept -> ex::env<>
+    {
+      return {};
+    }
+  };
+
+  TEST_CASE("merge_each - stores nested value error before set_stopped and decays lvalue errors",
+            "[sequence_senders][merge_each]")
+  {
+    {
+      destroying_next_state state{};
+      auto merged = exec::merge_each(ex::just(opstate_owned_string_error_sender{}));
+      auto op     = exec::subscribe(std::move(merged), destroying_sequence_receiver{&state});
+      ex::start(op);
+      CHECK(state.completed_);
+      CHECK(state.got_str_ == "opstate-owned-heap-allocated-error-payload-for-uaf-test");
+    }
+
+    {
+      destroying_next_state state{};
+      auto                  merged = exec::merge_each(ex::just(lvalue_int_error_sender{}));
+      auto op = exec::subscribe(std::move(merged), destroying_sequence_receiver{&state});
+      ex::start(op);
+      CHECK(state.completed_);
+      CHECK(state.got_int_ == 42);
+    }
+  }
+
+#if !STDEXEC_NO_STDCPP_EXCEPTIONS()
+  struct throwing_copy_error
+  {
+    throwing_copy_error() = default;
+    throwing_copy_error(throwing_copy_error const &)
+    {
+      throw std::runtime_error("copy boom");
+    }
+    throwing_copy_error(throwing_copy_error&&) noexcept = default;
+  };
+
+  struct throwing_lvalue_error_sender
+  {
+    using sender_concept = ex::sender_tag;
+    using completion_signatures =
+      ex::completion_signatures<ex::set_value_t(int), ex::set_error_t(throwing_copy_error)>;
+
+    template <class Receiver>
+    struct operation
+    {
+      Receiver            rcvr_;
+      throwing_copy_error err_{};
+
+      void start() & noexcept
+      {
+        ex::set_error(static_cast<Receiver&&>(rcvr_), err_);
+      }
+    };
+
+    template <class Receiver>
+    auto connect(Receiver rcvr) && noexcept -> operation<Receiver>
+    {
+      return {static_cast<Receiver&&>(rcvr)};
+    }
+  };
+
+  TEST_CASE("merge_each - captures exception_ptr when copying lvalue nested error throws",
+            "[sequence_senders][merge_each]")
+  {
+    destroying_next_state state{};
+    auto                  merged = exec::merge_each(ex::just(throwing_lvalue_error_sender{}));
+    auto op = exec::subscribe(std::move(merged), destroying_sequence_receiver{&state});
+    ex::start(op);
+    CHECK(state.completed_);
+    REQUIRE(state.got_eptr_ != nullptr);
+    CHECK_THROWS_AS(std::rethrow_exception(state.got_eptr_), std::runtime_error);
+  }
+#endif
 }  // namespace
