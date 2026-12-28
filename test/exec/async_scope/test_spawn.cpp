@@ -1,3 +1,4 @@
+#include "test_common/allocators.hpp"
 #include "test_common/receivers.hpp"
 #include "test_common/schedulers.hpp"
 #include "test_common/type_helpers.hpp"
@@ -247,5 +248,21 @@ namespace
     // Now the scope should again be empty
     // TODO: reenable this
     // REQUIRE(P2519::__scope::empty(scope));
+  }
+
+  TEST_CASE("spawn uses get_allocator from the environment", "[async_scope][spawn]")
+  {
+    std::size_t allocated = 0;
+    {
+      test_allocator<std::byte> alloc{&allocated};
+      auto                      env = ex::prop{ex::get_allocator, alloc};
+      impulse_scheduler         sch;
+      async_scope               scope;
+
+      scope.spawn(ex::starts_on(sch, ex::just()), env);
+      CHECK(allocated > 0);
+      sch.start_next();
+      CHECK(allocated == 0);
+    }
   }
 }  // namespace

@@ -23,6 +23,8 @@
 #include "stoppable_base.hpp"
 
 #include "../stdexec/__detail/__atomic.hpp"
+#include "../stdexec/__detail/__scope.hpp"
+#include <memory>
 #include <mutex>
 
 #include "../stdexec/__detail/__prologue.hpp"
@@ -812,10 +814,22 @@ namespace experimental::execution
         : __spawn_opstate_base<_Env>{__env::__join(static_cast<_Env&&>(__env),
                                                    __spawn_env{
                                                      __scope->__stop_source_.get_token()}),
-                                     [](__spawn_opstate_base<_Env>* __op)
-                                     { delete static_cast<__spawn_opstate*>(__op); }}
+                                     &__delete_op}
         , __data_(static_cast<_Sender&&>(__sndr), __spawn_receiver<_Env>{this})
       {}
+
+      static constexpr void __delete_op(__spawn_opstate_base<_Env>* __base) noexcept
+      {
+        auto* __self    = static_cast<__spawn_opstate*>(__base);
+        auto  __alloc   = STDEXEC::__with_default(STDEXEC::get_allocator,
+                                               std::allocator<__spawn_opstate>())(__self->__env_);
+        using __alloc_t = decltype(__alloc);
+        using __op_alloc_t =
+          std::allocator_traits<__alloc_t>::template rebind_alloc<__spawn_opstate>;
+        __op_alloc_t __op_alloc{__alloc};
+        std::allocator_traits<__op_alloc_t>::destroy(__op_alloc, __self);
+        std::allocator_traits<__op_alloc_t>::deallocate(__op_alloc, __self, 1);
+      }
 
       constexpr explicit __spawn_opstate(_Sender __sndr, _Env __env, __impl const * __scope)
         : __spawn_opstate(STDEXEC::connect,
@@ -867,13 +881,24 @@ namespace experimental::execution
         requires sender_to<__nest_sender<__decay_t<_Sender>>, __spawn_receiver<_Env>>
       void spawn(_Sender&& __sndr, _Env __env = {})
       {
-        using __opstate_t = __spawn_opstate<__nest_sender<__decay_t<_Sender>>, _Env>;
-        // this will connect and start the operation, after which the operation
-        // state is responsible for deleting itself after it completes.
-        [[maybe_unused]]
-        auto* __opstate = new __opstate_t{nest(static_cast<_Sender&&>(__sndr)),
-                                          static_cast<_Env&&>(__env),
-                                          &__impl_};
+        using __opstate_t  = __spawn_opstate<__nest_sender<__decay_t<_Sender>>, _Env>;
+        auto __alloc       = STDEXEC::__with_default(STDEXEC::get_allocator,
+                                               std::allocator<__opstate_t>())(__env);
+        using __alloc_t    = decltype(__alloc);
+        using __op_alloc_t = std::allocator_traits<__alloc_t>::template rebind_alloc<__opstate_t>;
+        __op_alloc_t           __op_alloc{__alloc};
+        __opstate_t*           __op = std::allocator_traits<__op_alloc_t>::allocate(__op_alloc, 1);
+        STDEXEC::__scope_guard __g{
+          [__op, &__op_alloc]() noexcept
+          { std::allocator_traits<__op_alloc_t>::deallocate(__op_alloc, __op, 1); }};
+        // This will connect and start the operation, after which the operation
+        // state is responsible for destroying and deallocating itself when it completes.
+        std::allocator_traits<__op_alloc_t>::construct(__op_alloc,
+                                                       __op,
+                                                       nest(static_cast<_Sender&&>(__sndr)),
+                                                       static_cast<_Env&&>(__env),
+                                                       &__impl_);
+        __g.__dismiss();
       }
 
       template <__movable_value _Env = env<>, sender_in<__env_t<_Env>> _Sender>
