@@ -63,25 +63,36 @@ namespace STDEXEC
       STDEXEC_ATTRIBUTE(host, device)
       void run() noexcept
       {
-        // execute work items until the __finishing_ flag is set:
-        while (!__finishing_.load(__std::memory_order_acquire))
+        // Transition __starting -> __running unless finish() already ran before
+        // run() entered. Checking with an acquire load first keeps the inline
+        // sync_wait fast path completely free of atomic RMWs.
+        unsigned __expected = __starting;
+        if (__state_.load(__std::memory_order_acquire) == __starting
+            && __state_.compare_exchange_strong(__expected,
+                                                __running,
+                                                __std::memory_order_acq_rel,
+                                                __std::memory_order_acquire))
         {
-          __queue_.wait_for_item();
-          __execute_all();
+          // execute work items until the __finishing state is set:
+          while (__state_.load(__std::memory_order_acquire) != __finishing)
+          {
+            __queue_.wait_for_item();
+            __execute_all();
+          }
         }
         // drain the queue, taking care to execute any tasks that get added
         // while executing the remaining tasks (also wait for other tasks that
         // might still be in flight):
         while (true)
         {
-          if (__execute_all())
-          {
-            continue;
-          }
-
           if (__task_count_.load(__std::memory_order_acquire) == 0)
           {
             break;
+          }
+
+          if (__execute_all())
+          {
+            continue;
           }
 
           // Another thread still has work in flight. Let it make progress.
@@ -92,12 +103,22 @@ namespace STDEXEC
       STDEXEC_ATTRIBUTE(host, device)
       void finish() noexcept
       {
+        // Fast path: if run() has not started yet, mark __finishing directly
+        // without pushing __noop_task or calling notify_one().
+        unsigned __expected = __starting;
+        if (__state_.compare_exchange_strong(__expected,
+                                             __finishing,
+                                             __std::memory_order_acq_rel,
+                                             __std::memory_order_acquire))
+        {
+          return;
+        }
         // Increment our task count to avoid lifetime issues. This is preventing
         // a use-after-free issue if finish is called from a different thread.
         // We increment the task counter by two to prevent the run loop from
         // exiting before we schedule the noop task.
         __task_count_.fetch_add(2, __std::memory_order_release);
-        if (!__finishing_.exchange(true, __std::memory_order_acq_rel))
+        if (__state_.exchange(__finishing, __std::memory_order_acq_rel) != __finishing)
         {
           // push an empty work item to the queue to wake up the consuming
           // thread and let it finish. The count will be decremented once the
@@ -256,8 +277,12 @@ namespace STDEXEC
 
       STDEXEC_ATTRIBUTE(host, device) static constexpr void __noop_(__task*) noexcept {}
 
+      static constexpr unsigned __starting  = 0;
+      static constexpr unsigned __running   = 1;
+      static constexpr unsigned __finishing = 2;
+
       __std::atomic<std::size_t>                 __task_count_{0};
-      __std::atomic<bool>                        __finishing_{false};
+      __std::atomic<unsigned>                    __state_{__starting};
       __atomic_intrusive_queue<&__task::__next_> __queue_{};
       __task                                     __noop_task{&__noop_};
     };

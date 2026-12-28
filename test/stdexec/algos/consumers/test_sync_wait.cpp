@@ -28,6 +28,7 @@
 #if STDEXEC_USE_MODULES()
 import std;
 #else
+#  include <atomic>
 #  include <thread>
 #endif
 
@@ -300,6 +301,45 @@ namespace
       std::is_same_v<
         std::tuple<>,
         ex::value_types_of_t<decltype(ex::just()), ex::env<>, decayed_tuple, std::type_identity_t>>);
+  }
+
+  TEST_CASE("run_loop handles inline finish, racing finish, and concurrent double finish",
+            "[consumers][sync_wait][run_loop]")
+  {
+    // Finish called before run() (inline sync_wait fast path).
+    for (int i = 0; i < 1000; ++i)
+    {
+      ex::run_loop loop;
+      loop.finish();
+      loop.run();
+    }
+
+    // Finish racing with run().
+    for (int i = 0; i < 500; ++i)
+    {
+      ex::run_loop     loop;
+      std::atomic<int> done{0};
+      std::thread      finisher(
+        [&]
+        {
+          loop.finish();
+          done.fetch_add(1, std::memory_order_release);
+        });
+      loop.run();
+      finisher.join();
+      CHECK(done.load(std::memory_order_acquire) == 1);
+    }
+
+    // Concurrent double finish() with run().
+    for (int i = 0; i < 200; ++i)
+    {
+      ex::run_loop loop;
+      std::thread  t1([&] { loop.finish(); });
+      std::thread  t2([&] { loop.finish(); });
+      loop.run();
+      t1.join();
+      t2.join();
+    }
   }
 
 #if STDEXEC_NAMESPACE_IS_WITHIN_STD()
