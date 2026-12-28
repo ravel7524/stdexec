@@ -141,7 +141,7 @@ namespace experimental::execution
   STDEXEC_ATTRIBUTE(nodiscard, always_inline, host, device)
   constexpr auto get_completion_behavior() noexcept
   {
-    return STDEXEC::__completion_behavior_of_v<_Tag, STDEXEC::env_of_t<_Sndr>, _Env...>();
+    return STDEXEC::__completion_behavior_of_v<_Tag, STDEXEC::env_of_t<_Sndr>, _Env...>;
   }
 }  // namespace experimental::execution
 

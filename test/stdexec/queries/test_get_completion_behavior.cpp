@@ -18,6 +18,8 @@
 
 #include <stdexec/execution.hpp>
 
+#include <exec/completion_behavior.hpp>
+
 namespace ex = STDEXEC;
 using cb     = ex::__completion_behavior;
 
@@ -104,3 +106,23 @@ static_assert(ex::__completes_inline<ex::set_value_t,
 static_assert(!ex::__completes_inline<ex::set_stopped_t,
                                       ex::env_of_t<decltype(__reschedule_on_current)>,
                                       ex::prop<ex::get_scheduler_t, ex::inline_scheduler>>);
+
+// exec::get_completion_behavior returns a completion_behavior constant usable directly
+// with exec::completion_behavior predicates, operator|, and common().
+constexpr auto __just_cb = exec::get_completion_behavior<ex::set_value_t, decltype(ex::just(42))>();
+static_assert(__just_cb == exec::completion_behavior::inline_completion);
+static_assert(exec::completion_behavior::is_affine(__just_cb));
+static_assert(!exec::completion_behavior::is_always_asynchronous(__just_cb));
+static_assert(!exec::completion_behavior::may_be_asynchronous(__just_cb));
+static_assert((__just_cb | exec::completion_behavior::asynchronous_affine)
+              == (exec::completion_behavior::inline_completion
+                  | exec::completion_behavior::asynchronous_affine));
+static_assert(exec::completion_behavior::common(__just_cb,
+                                                exec::completion_behavior::asynchronous_affine)
+              == (exec::completion_behavior::inline_completion
+                  | exec::completion_behavior::asynchronous_affine));
+
+constexpr auto __env_cb =
+  exec::get_completion_behavior<ex::set_value_t, __get_scheduler_sndr_t, __scheduler_env_t>();
+static_assert(__env_cb == exec::completion_behavior::inline_completion);
+static_assert(exec::completion_behavior::is_affine(__env_cb));
