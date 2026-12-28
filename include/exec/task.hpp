@@ -384,15 +384,25 @@ namespace experimental::execution
       failed,
     };
 
-    template <class _Promise>
+    template <class _Promise, class _Scheduler>
     struct __reschedule_receiver
     {
       using receiver_concept = receiver_tag;
 
       void set_value() noexcept
       {
+        // Only update the coroutine's current scheduler once the transition
+        // has actually succeeded, so failures leave get_start_scheduler honest.
+        STDEXEC_TRY
+        {
+          __parent_.promise().__context_->set_scheduler(*__new_sched_);
+        }
+        STDEXEC_CATCH_ALL
+        {
+          __eptr_ = std::current_exception();
+        }
         // Resuming the continuation of the parent coroutine will cause it to continue
-        // executing on the new scheduler.
+        // executing on the new scheduler (or rethrow __eptr_ if set_scheduler threw).
         STDEXEC::__coroutine_resume_nothrow(__parent_);
       }
 
@@ -419,6 +429,7 @@ namespace experimental::execution
 
       std::exception_ptr&               __eptr_;
       __std::coroutine_handle<_Promise> __parent_;
+      _Scheduler const *                __new_sched_;
     };
 
 #if !STDEXEC_APPLE_CLANG()
@@ -426,7 +437,7 @@ namespace experimental::execution
     struct __reschedule_awaiter
     {
       using __sender_t   = __result_of<unstoppable, schedule_result_t<_Scheduler>>;
-      using __receiver_t = __reschedule_receiver<_Promise>;
+      using __receiver_t = __reschedule_receiver<_Promise, _Scheduler>;
       using __opstate_t  = STDEXEC::connect_result_t<__sender_t, __receiver_t>;
 
       static constexpr auto await_ready() noexcept -> bool
@@ -440,7 +451,7 @@ namespace experimental::execution
         {
           auto& __p = __h.promise();
 
-          if (!std::exchange(__p.__rescheduled_, true))
+          if (!__p.__rescheduled_)
           {
             // Create a cleanup action that transitions back onto the current scheduler:
             auto __sched = get_start_scheduler(*__p.__context_);
@@ -452,12 +463,12 @@ namespace experimental::execution
             // at_coroutine_exit.hpp:
             __guard.await_suspend(__h);
             (void) __guard.await_resume();
+            __p.__rescheduled_ = true;
           }
 
-          __p.__context_->set_scheduler(__new_sched_);
           auto& __op = __opstate_.__emplace_from(STDEXEC::connect,
                                                  unstoppable(schedule(__new_sched_)),
-                                                 __receiver_t{__eptr_, __h});
+                                                 __receiver_t{__eptr_, __h, &__new_sched_});
           STDEXEC::start(__op);
           return true;  // suspend the coroutine until the scheduler operation completes
         }
@@ -468,7 +479,7 @@ namespace experimental::execution
         }
       }
 
-      void await_resume() noexcept
+      void await_resume()
       {
         if (__eptr_)
         {

@@ -376,7 +376,110 @@ namespace
     }
     CHECK(count == 3);
   }
-#  endif  // !STDEXEC_NO_STDCPP_EXCEPTIONS()
+
+#    if !STDEXEC_APPLE_CLANG()
+  struct throwing_connect_scheduler
+  {
+    using scheduler_concept = ex::scheduler_tag;
+
+    struct sender
+    {
+      using sender_concept        = ex::sender_tag;
+      using completion_signatures = ex::completion_signatures<ex::set_value_t()>;
+
+      struct attrs
+      {
+        [[nodiscard]]
+        auto query(ex::get_completion_scheduler_t<ex::set_value_t>) const noexcept
+          -> throwing_connect_scheduler;
+      };
+
+      template <class Receiver>
+      struct operation
+      {
+        void start() & noexcept {}
+      };
+
+      [[nodiscard]]
+      auto get_env() const noexcept -> attrs
+      {
+        return {};
+      }
+
+      template <class Receiver>
+      auto connect(Receiver) const -> operation<Receiver>
+      {
+        throw std::runtime_error("connect boom");
+      }
+    };
+
+    [[nodiscard]]
+    auto schedule() const noexcept -> sender
+    {
+      return {};
+    }
+
+    auto operator==(throwing_connect_scheduler const &) const noexcept -> bool = default;
+  };
+
+  inline auto throwing_connect_scheduler::sender::attrs::query(
+    ex::get_completion_scheduler_t<ex::set_value_t>) const noexcept -> throwing_connect_scheduler
+  {
+    return {};
+  }
+
+  TEST_CASE("task - reschedule_coroutine_on propagates errors without terminating or updating "
+            "scheduler",
+            "[types][task][reschedule]")
+  {
+    exec::single_thread_context ctx;
+    auto                        orig = ctx.get_scheduler();
+
+    SECTION("set_error from schedule()")
+    {
+      error_scheduler<std::exception_ptr> bad{std::make_exception_ptr(std::runtime_error("sched "
+                                                                                         "boom"))};
+      auto                                work = [](error_scheduler<std::exception_ptr> bad_sch,
+                     ex::run_loop::scheduler             orig_sch) -> exec::task<bool>
+      {
+        bool caught = false;
+        try
+        {
+          co_await exec::reschedule_coroutine_on(bad_sch);
+        }
+        catch (std::runtime_error const & e)
+        {
+          caught = std::string_view(e.what()) == "sched boom";
+        }
+        auto cur = co_await ex::read_env(ex::get_start_scheduler);
+        co_return caught && (cur == orig_sch);
+      }(bad, orig);
+      auto [ok] = ex::sync_wait(ex::starts_on(orig, std::move(work))).value();
+      CHECK(ok);
+    }
+
+    SECTION("exception thrown by connect()")
+    {
+      auto work = [](ex::run_loop::scheduler orig_sch) -> exec::task<bool>
+      {
+        bool caught = false;
+        try
+        {
+          co_await exec::reschedule_coroutine_on(throwing_connect_scheduler{});
+        }
+        catch (std::runtime_error const & e)
+        {
+          caught = std::string_view(e.what()) == "connect boom";
+        }
+        auto cur = co_await ex::read_env(ex::get_start_scheduler);
+        co_return caught && (cur == orig_sch);
+      }(orig);
+      auto [ok] = ex::sync_wait(ex::starts_on(orig, std::move(work))).value();
+      CHECK(ok);
+    }
+  }
+#    endif  // !STDEXEC_APPLE_CLANG()
+#  endif    // !STDEXEC_NO_STDCPP_EXCEPTIONS()
 
   // Regression tests for https://github.com/NVIDIA/stdexec/issues/2134: the
   // schedulers of exec::static_thread_pool and exec::timed_thread_context used
