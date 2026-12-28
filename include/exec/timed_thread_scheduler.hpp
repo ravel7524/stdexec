@@ -100,6 +100,22 @@ namespace experimental::execution
         , set_stopped_{set_stopped}
       {}
 
+      void request_cancel() noexcept
+      {
+        // GCC 15 emits a false-positive -Wstringop-overflow when inlining an
+        // atomic store through __inplace_stoppable_base's static_cast.
+        STDEXEC_PRAGMA_PUSH()
+        STDEXEC_PRAGMA_IGNORE_GNU("-Wstringop-overflow")
+        cancel_requested_.store(true, STDEXEC::__std::memory_order_release);
+        STDEXEC_PRAGMA_POP()
+      }
+
+      [[nodiscard]]
+      auto is_cancel_requested() const noexcept -> bool
+      {
+        return cancel_requested_.load(STDEXEC::__std::memory_order_acquire);
+      }
+
       time_point time_point_;
       // we increase the when counter to ensure that the heap is stable
       // when two operations have the same time_point
@@ -108,6 +124,7 @@ namespace experimental::execution
       timed_thread_schedule_operation_base* prev_  = nullptr;
       timed_thread_schedule_operation_base* left_  = nullptr;
       timed_thread_schedule_operation_base* right_ = nullptr;
+      STDEXEC::__std::atomic<bool>          cancel_requested_{false};
       void (*set_stopped_)(timed_thread_operation_base*) noexcept;
     };
 
@@ -166,7 +183,12 @@ namespace experimental::execution
       {
         if (op->command_ == command_type::command_type::schedule)
         {
-          auto* task  = static_cast<task_type*>(op);
+          auto* task = static_cast<task_type*>(op);
+          if (task->is_cancel_requested())
+          {
+            task->set_stopped_(task);
+            continue;
+          }
           task->when_ = _time_thrd_sched::when_type{task->time_point_, submission_counter_++};
           heap_.insert(task);
         }
@@ -208,6 +230,7 @@ namespace experimental::execution
           while (
             !n_submissions_in_flight_.compare_exchange_weak(expected,
                                                             context_closed,
+                                                            STDEXEC::__std::memory_order_acq_rel,
                                                             STDEXEC::__std::memory_order_acquire))
           {
             STDEXEC::__spin_loop_pause();
@@ -228,6 +251,38 @@ namespace experimental::execution
       }
     }
 
+    auto try_begin_submission() noexcept -> bool
+    {
+      std::ptrdiff_t expected = n_submissions_in_flight_.load(STDEXEC::__std::memory_order_acquire);
+      while (expected >= 0)
+      {
+        if (n_submissions_in_flight_.compare_exchange_weak(expected,
+                                                           expected + 1,
+                                                           STDEXEC::__std::memory_order_acq_rel,
+                                                           STDEXEC::__std::memory_order_acquire))
+        {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void submit_reserved(command_type* op)
+    {
+      command_queue_.push_back(op);
+      {
+        std::scoped_lock lock{ready_mutex_};
+        ready_ = true;
+      }
+      cv_.notify_one();
+      n_submissions_in_flight_.fetch_sub(1, STDEXEC::__std::memory_order_release);
+    }
+
+    void cancel_reserved() noexcept
+    {
+      n_submissions_in_flight_.fetch_sub(1, STDEXEC::__std::memory_order_release);
+    }
+
     void schedule(command_type* op)
     {
       // A stop requested on the context thread completes inline only if it finds the operation
@@ -238,7 +293,8 @@ namespace experimental::execution
       if (op->command_ == command_type::command_type::schedule && is_running_thread())
       {
         auto* task = static_cast<task_type*>(op);
-        if (n_submissions_in_flight_.load(STDEXEC::__std::memory_order_relaxed) < 0)
+        if (n_submissions_in_flight_.load(STDEXEC::__std::memory_order_acquire) < 0
+            || task->is_cancel_requested())
         {
           task->set_stopped_(task);
           return;
@@ -247,9 +303,7 @@ namespace experimental::execution
         heap_.insert(task);
         return;
       }
-      std::ptrdiff_t n = n_submissions_in_flight_.fetch_add(1,
-                                                            STDEXEC::__std::memory_order_relaxed);
-      if (n < 0)
+      if (!try_begin_submission())
       {
         if (op->command_ == command_type::command_type::schedule)
         {
@@ -260,18 +314,9 @@ namespace experimental::execution
           STDEXEC_ASSERT(op->command_ == command_type::command_type::stop);
           static_cast<stop_type*>(op)->set_value_(op);
         }
-        n_submissions_in_flight_.compare_exchange_strong(n,
-                                                         context_closed,
-                                                         STDEXEC::__std::memory_order_relaxed);
         return;
       }
-      command_queue_.push_back(op);
-      {
-        std::scoped_lock lock{ready_mutex_};
-        ready_ = true;
-      }
-      cv_.notify_one();
-      n_submissions_in_flight_.fetch_sub(1, STDEXEC::__std::memory_order_release);
+      submit_reserved(op);
     }
 
     void request_stop()
@@ -294,8 +339,8 @@ namespace experimental::execution
     bool                                   ready_{false};
     bool                                   stop_requested_{false};
     std::condition_variable                cv_;
-    std::thread                            run_thread_;
     std::size_t                            submission_counter_{1};
+    std::thread                            run_thread_;
   };
 
   namespace _time_thrd_sched
@@ -320,7 +365,7 @@ namespace experimental::execution
             [](_time_thrd_sched::timed_thread_operation_base* op) noexcept
             {
               auto* self    = static_cast<timed_thread_schedule_at_op*>(op);
-              int   counter = self->ref_count_.fetch_sub(1, STDEXEC::__std::memory_order_relaxed);
+              int   counter = self->ref_count_.fetch_sub(1, STDEXEC::__std::memory_order_acq_rel);
               if (counter == 1)
               {
                 self->deregister_stoppable();
@@ -330,7 +375,7 @@ namespace experimental::execution
             [](_time_thrd_sched::timed_thread_operation_base* op) noexcept
             {
               auto* self    = static_cast<timed_thread_schedule_at_op*>(op);
-              int   counter = self->ref_count_.fetch_sub(1, STDEXEC::__std::memory_order_relaxed);
+              int   counter = self->ref_count_.fetch_sub(1, STDEXEC::__std::memory_order_acq_rel);
               if (counter == 1)
               {
                 self->deregister_stoppable();
@@ -344,7 +389,7 @@ namespace experimental::execution
                      auto* stop = static_cast<_time_thrd_sched::timed_thread_stop_operation*>(op);
                      auto* self = static_cast<timed_thread_schedule_at_op*>(stop->target_);
                      int   counter = self->ref_count_.fetch_sub(1,
-                                                              STDEXEC::__std::memory_order_relaxed);
+                                                              STDEXEC::__std::memory_order_acq_rel);
                      if (counter == 1)
                      {
                        self->deregister_stoppable();
@@ -358,7 +403,10 @@ namespace experimental::execution
       {
         this->register_stoppable(STDEXEC::get_stop_token(STDEXEC::get_env(rcvr_)));
         int expected = 0;
-        if (ref_count_.compare_exchange_strong(expected, 1, STDEXEC::__std::memory_order_relaxed))
+        if (ref_count_.compare_exchange_strong(expected,
+                                               1,
+                                               STDEXEC::__std::memory_order_acq_rel,
+                                               STDEXEC::__std::memory_order_acquire))
         {
           schedule_this();
         }
@@ -377,21 +425,32 @@ namespace experimental::execution
 
       constexpr void on_stop_requested() noexcept
       {
+        // Mark cancellation before submitting stop_op_ (or before checking heap_)
+        // so drain_commands() observes cancellation even if stop_op_ drains ahead
+        // of this operation.
+        this->request_cancel();
         // On the context thread, an operation still waiting in the heap (ref_count_ == 1:
         // started, no stop in flight) is removed and completed with set_stopped() inline.
         // Queueing a stop command instead would hold the completion until run() next drains
         // its queue.
         if (context_.is_running_thread()
-            && ref_count_.load(STDEXEC::__std::memory_order_relaxed) == 1
+            && ref_count_.load(STDEXEC::__std::memory_order_acquire) == 1
             && context_.heap_.erase(this))
         {
-          ref_count_.store(0, STDEXEC::__std::memory_order_relaxed);
+          ref_count_.store(0, STDEXEC::__std::memory_order_release);
           this->deregister_stoppable();
           STDEXEC::set_stopped(std::move(rcvr_));
         }
-        else if (ref_count_.fetch_add(1, STDEXEC::__std::memory_order_relaxed) == 1)
+        else if (context_.try_begin_submission())
         {
-          context_.schedule(&stop_op_);
+          if (ref_count_.fetch_add(1, STDEXEC::__std::memory_order_acq_rel) == 1)
+          {
+            context_.submit_reserved(&stop_op_);
+          }
+          else
+          {
+            context_.cancel_reserved();
+          }
         }
       }
 

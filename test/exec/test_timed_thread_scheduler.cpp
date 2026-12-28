@@ -26,6 +26,7 @@
 #include <chrono>
 #include <concepts>
 #include <future>
+#include <memory>
 #include <optional>
 #if __has_include(<stop_token>)
 #  include <stop_token>
@@ -480,6 +481,53 @@ namespace
     source.request_stop();
     REQUIRE(future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     CHECK(future.get() == completion::stopped);
+  }
+
+  TEST_CASE("timed_thread_scheduler - a stop request that races with start and context teardown "
+            "completes",
+            "[timed_thread_scheduler][stop]")
+  {
+    for (int i = 0; i < 100; ++i)
+    {
+      // On the heap, so that AddressSanitizer sees any use of the context after its destruction.
+      auto                         context = std::make_unique<exec::timed_thread_context>();
+      STDEXEC::inplace_stop_source source;
+      std::atomic<int>             completed{0};
+      auto                         env = STDEXEC::prop{STDEXEC::get_stop_token, source.get_token()};
+      struct counting_receiver
+      {
+        using receiver_concept = STDEXEC::receiver_tag;
+        decltype(env)     env_;
+        std::atomic<int> *completed_;
+
+        void set_value() && noexcept
+        {
+          completed_->fetch_add(1, std::memory_order_release);
+        }
+
+        void set_stopped() && noexcept
+        {
+          completed_->fetch_add(1, std::memory_order_release);
+        }
+
+        [[nodiscard]]
+        auto get_env() const noexcept -> decltype(env)
+        {
+          return env_;
+        }
+      };
+
+      auto        op = STDEXEC::connect(exec::schedule_after(context->get_scheduler(),
+                                                      std::chrono::hours(1)),
+                                 counting_receiver{env, &completed});
+      std::thread stopper([&] { source.request_stop(); });
+      // start() must return before the context is destroyed, but the stop request may still be
+      // in progress: the context completes the operation only after the stop callback is done.
+      STDEXEC::start(op);
+      context.reset();
+      stopper.join();
+      CHECK(completed.load(std::memory_order_acquire) == 1);
+    }
   }
 
   STDEXEC_PRAGMA_POP()
