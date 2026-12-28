@@ -1095,6 +1095,10 @@ namespace experimental::execution
   struct schedule_all_t
   {
     template <class Pool, class Range>
+      requires std::ranges::random_access_range<Range> && std::ranges::sized_range<Range>
+            && std::ranges::random_access_range<STDEXEC::__decay_t<Range>>
+            && std::ranges::sized_range<STDEXEC::__decay_t<Range>>
+            && STDEXEC::__decay_copyable<Range>
     auto operator()(Pool& pool, Range&& range) const
     {
       using data_t = _pool::_schedule_all::_data<STDEXEC::__decay_t<Range>, Pool>;
@@ -1126,7 +1130,12 @@ namespace experimental::execution
     template <class Sequence, exec::sequence_receiver_of<_item_types_t<Sequence>> Receiver>
       requires STDEXEC::__decay_copyable<
         STDEXEC::__copy_cvref_t<STDEXEC::__data_of<Sequence>, _range_t<Sequence>>>
-    static auto subscribe(Sequence&& seq, Receiver rcvr) noexcept -> _opstate_t<Sequence, Receiver>
+    static auto subscribe(Sequence&& seq, Receiver rcvr)
+      noexcept(STDEXEC::__nothrow_constructible_from<
+               _opstate_t<Sequence, Receiver>,
+               STDEXEC::__copy_cvref_t<STDEXEC::__data_of<Sequence>, _range_t<Sequence>>,
+               _pool_t<Sequence>&,
+               Receiver>) -> _opstate_t<Sequence, Receiver>
     {
       auto&& data = STDEXEC::__get<1>(static_cast<Sequence&&>(seq));
       return _opstate_t<Sequence, Receiver>{static_cast<decltype(data)&&>(data).range_,

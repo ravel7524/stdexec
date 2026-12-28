@@ -21,15 +21,21 @@
 #include <test_common/type_helpers.hpp>
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <forward_list>
 #include <limits>
+#include <list>
+#include <memory_resource>
+#include <new>
+#include <ranges>
 #include <utility>
+#include <vector>
 
 namespace ex = STDEXEC;
 
-#if !STDEXEC_NO_STDCPP_EXCEPTIONS()
 namespace
 {
   class inline_test_thread_pool : public exec::thread_pool_base<inline_test_thread_pool>
@@ -59,6 +65,82 @@ namespace
       task->execute_(task, tid);
     }
   };
+
+  struct schedule_all_move_only_range
+  {
+    explicit schedule_all_move_only_range(std::vector<int> values)
+      : values_(std::move(values))
+    {}
+
+    schedule_all_move_only_range(schedule_all_move_only_range &&) noexcept = default;
+    schedule_all_move_only_range(schedule_all_move_only_range const &)     = delete;
+    auto
+    operator=(schedule_all_move_only_range &&) noexcept -> schedule_all_move_only_range & = default;
+    auto operator=(schedule_all_move_only_range const &) -> schedule_all_move_only_range & = delete;
+
+    auto begin() noexcept
+    {
+      return values_.begin();
+    }
+
+    auto end() noexcept
+    {
+      return values_.end();
+    }
+
+   private:
+    std::vector<int> values_;
+  };
+
+  struct schedule_all_noop_seq_receiver
+  {
+    using receiver_concept = ex::receiver_tag;
+
+    template <class Item>
+    auto set_next(Item &&) noexcept
+    {
+      return ex::just_stopped();
+    }
+
+    void set_value() noexcept {}
+    void set_error(std::exception_ptr) noexcept {}
+    void set_stopped() noexcept {}
+
+    [[nodiscard]]
+    auto get_env() const noexcept -> ex::env<>
+    {
+      return {};
+    }
+  };
+
+  TEST_CASE("schedule_all constrains ranges and conditional subscribe noexcept",
+            "[thread_pool_base][schedule_all]")
+  {
+    STATIC_REQUIRE(
+      std::invocable<exec::schedule_all_t, inline_test_thread_pool &, std::vector<int> &>);
+    STATIC_REQUIRE(
+      std::invocable<exec::schedule_all_t, inline_test_thread_pool &, std::vector<int> const &>);
+    STATIC_REQUIRE(std::invocable<exec::schedule_all_t,
+                                  inline_test_thread_pool &,
+                                  schedule_all_move_only_range &&>);
+    STATIC_REQUIRE(std::invocable<exec::schedule_all_t,
+                                  inline_test_thread_pool &,
+                                  decltype(std::views::iota(0, 4))>);
+    STATIC_REQUIRE_FALSE(
+      std::invocable<exec::schedule_all_t, inline_test_thread_pool &, std::list<int> &>);
+    STATIC_REQUIRE_FALSE(
+      std::invocable<exec::schedule_all_t, inline_test_thread_pool &, std::forward_list<int> &>);
+
+    using seq_t = decltype(exec::schedule_all(std::declval<inline_test_thread_pool &>(),
+                                              std::views::iota(0, 4)));
+    STATIC_REQUIRE_FALSE(noexcept(
+      exec::subscribe(std::declval<seq_t>(), std::declval<schedule_all_noop_seq_receiver>())));
+  }
+}  // namespace
+
+#if !STDEXEC_NO_STDCPP_EXCEPTIONS()
+namespace
+{
 
   struct value_capture_error
   {};
@@ -334,6 +416,53 @@ namespace
     auto pool_sndr2 = ex::transform_sender(std::move(sndr2), env);
     check_val_types<ex::__mset<pack<int>>>(pool_sndr2);
     check_err_types<ex::__mset<std::exception_ptr>>(pool_sndr2);
+  }
+
+  struct throwing_memory_resource : std::pmr::memory_resource
+  {
+    void *do_allocate(std::size_t, std::size_t) override
+    {
+      throw std::bad_alloc{};
+    }
+
+    void do_deallocate(void *, std::size_t, std::size_t) override {}
+
+    auto do_is_equal(std::pmr::memory_resource const &other) const noexcept -> bool override
+    {
+      return this == &other;
+    }
+  };
+
+  struct alloc_seq_receiver
+  {
+    using receiver_concept = ex::receiver_tag;
+    std::pmr::polymorphic_allocator<std::byte> alloc_;
+
+    template <class Item>
+    auto set_next(Item &&) noexcept
+    {
+      return ex::just_stopped();
+    }
+
+    void set_value() noexcept {}
+    void set_error(std::exception_ptr) noexcept {}
+    void set_stopped() noexcept {}
+
+    [[nodiscard]]
+    auto get_env() const noexcept
+    {
+      return ex::prop{ex::get_allocator, alloc_};
+    }
+  };
+
+  TEST_CASE("schedule_all::subscribe propagates bad_alloc instead of terminating",
+            "[thread_pool_base][schedule_all]")
+  {
+    inline_test_thread_pool  pool;
+    throwing_memory_resource mr;
+    alloc_seq_receiver       rcvr{std::pmr::polymorphic_allocator<std::byte>{&mr}};
+    auto                     seq = exec::schedule_all(pool, std::views::iota(0, 4));
+    CHECK_THROWS_AS(exec::subscribe(std::move(seq), rcvr), std::bad_alloc);
   }
 }  // namespace
 #endif  // !STDEXEC_NO_STDCPP_EXCEPTIONS()
