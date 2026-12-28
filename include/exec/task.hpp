@@ -150,22 +150,24 @@ namespace experimental::execution
 
       inplace_stop_token __stop_token_;
 
+      template <class _ParentPromise>
+      constexpr explicit __default_task_context_impl(std::true_type,
+                                                     _ParentPromise& __parent) noexcept
+        : __optional_scheduler_storage<_SchedulerAffinity>{get_start_scheduler(get_env(__parent))}
+      {}
+
+      template <class _ParentPromise>
+      constexpr explicit __default_task_context_impl(std::false_type, _ParentPromise&) noexcept
+      {}
+
      public:
       template <class _ParentPromise>
       constexpr explicit __default_task_context_impl(_ParentPromise& __parent) noexcept
-      {
-        if constexpr (__with_affinity)
-        {
-          if constexpr (__parent_promise_has_start_scheduler<_ParentPromise>())
-          {
-            // get_start_scheduler is used here to get the parent's "current"
-            // scheduler, which is the one on which this task has been started
-            // (i.e., co_await-ed).
-            auto __parent_sched = get_start_scheduler(get_env(__parent));
-            this->__scheduler_  = __parent_sched;
-          }
-        }
-      }
+        : __default_task_context_impl(
+            std::bool_constant<__with_affinity
+                               && __parent_promise_has_start_scheduler<_ParentPromise>()>{},
+            __parent)
+      {}
 
       template <scheduler _Scheduler>
       constexpr explicit __default_task_context_impl(_Scheduler&& __sched) noexcept
@@ -509,12 +511,43 @@ namespace experimental::execution
 
       using __promise_context_t = _Context::template promise_context_t<__promise>;
 
+      struct __attrs
+      {
+        template <class _Env>
+          requires __std::same_as<__promise_context_t,
+                                  __default_task_context_impl<__scheduler_affinity::__sticky>>
+                && __start_scheduler_provider<_Env>
+        [[nodiscard]]
+        constexpr auto
+        query(exec::get_completion_behavior_t<set_value_t>, _Env const &) const noexcept
+        {
+          using __sched_t = __call_result_t<get_start_scheduler_t, _Env const &>;
+          if constexpr (!__completes_inline<set_value_t,
+                                            env_of_t<schedule_result_t<__sched_t>>,
+                                            _Env>)
+          {
+            return exec::completion_behavior::asynchronous_affine
+                 | exec::completion_behavior::inline_completion;
+          }
+          else
+          {
+            return exec::completion_behavior::unknown;
+          }
+        }
+      };
+
      public:
       using promise_type = __promise;
 
       constexpr basic_task(basic_task&& __that) noexcept
         : __coro_(std::exchange(__that.__coro_, {}))
       {}
+
+      [[nodiscard]]
+      constexpr auto get_env() const noexcept -> __attrs
+      {
+        return {};
+      }
 
       // Make this task awaitable within a particular context:
       template <class _ParentPromise>

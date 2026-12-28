@@ -414,6 +414,30 @@ namespace
     CHECK(ran);
   }
 
+  TEST_CASE("task - exposes affine completion behavior only for sticky non-inline environments",
+            "[types][task][affinity]")
+  {
+    using rl_env_t        = ex::prop<ex::get_start_scheduler_t, ex::run_loop::scheduler>;
+    using il_env_t        = ex::prop<ex::get_start_scheduler_t, ex::inline_scheduler>;
+    using non_sticky_task = exec::__task::basic_task<int, exec::__task::inline_task_context<int>>;
+
+    STATIC_REQUIRE(exec::get_completion_behavior<ex::set_value_t, exec::task<int>>()
+                   == exec::completion_behavior::unknown);
+    STATIC_REQUIRE(exec::get_completion_behavior<ex::set_value_t, exec::task<int>, rl_env_t>()
+                   == (exec::completion_behavior::asynchronous_affine
+                       | exec::completion_behavior::inline_completion));
+    STATIC_REQUIRE(
+      ex::__completes_where_it_starts<ex::set_value_t, ex::env_of_t<exec::task<int>>, rl_env_t>);
+    STATIC_REQUIRE(exec::get_completion_behavior<ex::set_value_t, exec::task<int>, il_env_t>()
+                   == exec::completion_behavior::unknown);
+    STATIC_REQUIRE(
+      !ex::__completes_where_it_starts<ex::set_value_t, ex::env_of_t<exec::task<int>>, il_env_t>);
+    STATIC_REQUIRE(exec::get_completion_behavior<ex::set_value_t, non_sticky_task, rl_env_t>()
+                   == exec::completion_behavior::unknown);
+    STATIC_REQUIRE(
+      !ex::__completes_where_it_starts<ex::set_value_t, ex::env_of_t<non_sticky_task>, rl_env_t>);
+  }
+
 #  if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
   // A minimal coroutine whose environment provides a std::stop_token, for
   // awaiting a task from a parent whose token is not inplace_stop_token.
