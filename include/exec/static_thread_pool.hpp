@@ -813,7 +813,7 @@ namespace experimental::execution
       }
 
       std::size_t const thread_index = random_thread_index_with_constraints(constraints);
-      if (queue.queues_[thread_index].push_front(task))
+      if (correct_queue->queues_[thread_index].push_front(task))
       {
         thread_states_[thread_index]->notify();
       }
@@ -866,10 +866,23 @@ namespace experimental::execution
         }
       }
 
-      std::uint32_t const total_threads = available_parallelism();
-      for (std::uint32_t i = 0; i < total_threads; ++i)
+      auto const is_eligible = [&](_thread_index_by_numa_node const & thread) noexcept -> bool
       {
-        auto [begin, end] = _pool::_even_share(tasks_size, i, total_threads);
+        return constraints[static_cast<std::size_t>(thread.numa_node)];
+      };
+      // Share the tasks among the threads that the constraints allow or, as enqueue()
+      // does, among all threads if the constraints allow none.
+      auto const n_eligible = static_cast<std::size_t>(
+        std::ranges::count_if(thread_index_by_numa_node_, is_eligible));
+      std::size_t const n_threads = n_eligible == 0 ? thread_count_ : n_eligible;
+      std::size_t       rank      = 0;
+      for (auto const & thread: thread_index_by_numa_node_)
+      {
+        if (n_eligible != 0 && !is_eligible(thread))
+        {
+          continue;
+        }
+        auto [begin, end] = _pool::_even_share(tasks_size, rank++, n_threads);
         if (begin == end)
         {
           continue;
@@ -879,8 +892,8 @@ namespace experimental::execution
         {
           tmp.push_back(tasks.pop_front());
         }
-        correct_queue->queues_[i].prepend(std::move(tmp));
-        thread_states_[i]->notify();
+        correct_queue->queues_[thread.thread_index].prepend(std::move(tmp));
+        thread_states_[thread.thread_index]->notify();
       }
     }
 

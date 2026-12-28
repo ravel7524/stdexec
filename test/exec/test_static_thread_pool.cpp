@@ -538,3 +538,79 @@ TEST_CASE("tasks that a task on static_thread_pool schedules run in parallel wit
     CHECK(ex::sync_wait(ex::starts_on(sched, ex::just() | ex::then(parent))));
   }
 }
+
+namespace
+{
+  struct constrained_bulk_probe_task : exec::_pool::_task_base
+  {
+    std::latch*            done_;
+    std::atomic<unsigned>* excluded_hits_;
+
+    explicit constrained_bulk_probe_task(std::latch* done, std::atomic<unsigned>* hits) noexcept
+      : exec::_pool::_task_base{&execute_impl}
+      , done_(done)
+      , excluded_hits_(hits)
+    {}
+
+    static void execute_impl(exec::_pool::_task_base* base, std::uint32_t tid) noexcept
+    {
+      auto* self = static_cast<constrained_bulk_probe_task*>(base);
+      if (tid < 2)
+      {
+        self->excluded_hits_->fetch_add(1, std::memory_order_relaxed);
+      }
+      self->done_->count_down();
+    }
+  };
+}  // namespace
+
+TEST_CASE("static_thread_pool::bulk_enqueue honors NUMA constraints and empty-match fallback",
+          "[types][static_thread_pool]")
+{
+  // blockSize = 16 > 4 tasks ensures blocks never fill and trigger cross-node stealing.
+  exec::static_thread_pool pool{4,
+                                exec::bwos_params{.blockSize = 16},
+                                exec::numa_policy{two_node_numa_policy{}}};
+
+  SECTION("eligible node only")
+  {
+    exec::nodemask constraints{};
+    constraints.set(0);  // threads 2 and 3 in two_node_numa_policy
+
+    std::latch                  done{4};
+    std::atomic<unsigned>       excluded_hits{0};
+    constrained_bulk_probe_task t0{&done, &excluded_hits};
+    constrained_bulk_probe_task t1{&done, &excluded_hits};
+    constrained_bulk_probe_task t2{&done, &excluded_hits};
+    constrained_bulk_probe_task t3{&done, &excluded_hits};
+
+    ex::__intrusive_queue<&exec::_pool::_task_base::next_> q{};
+    q.push_back(&t0);
+    q.push_back(&t1);
+    q.push_back(&t2);
+    q.push_back(&t3);
+    pool.bulk_enqueue(*pool.get_remote_queue(), std::move(q), 4, constraints);
+    done.wait();
+    CHECK(excluded_hits.load() == 0);
+  }
+
+  SECTION("zero eligible nodes falls back to all workers")
+  {
+    exec::nodemask              empty_constraints{};
+    std::latch                  done{4};
+    std::atomic<unsigned>       dummy{0};
+    constrained_bulk_probe_task t0{&done, &dummy};
+    constrained_bulk_probe_task t1{&done, &dummy};
+    constrained_bulk_probe_task t2{&done, &dummy};
+    constrained_bulk_probe_task t3{&done, &dummy};
+
+    ex::__intrusive_queue<&exec::_pool::_task_base::next_> q{};
+    q.push_back(&t0);
+    q.push_back(&t1);
+    q.push_back(&t2);
+    q.push_back(&t3);
+    pool.bulk_enqueue(*pool.get_remote_queue(), std::move(q), 4, empty_constraints);
+    done.wait();
+    SUCCEED();
+  }
+}
