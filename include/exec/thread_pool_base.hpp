@@ -55,7 +55,6 @@ import stdexec;
 #    include <cstdint>
 #    include <exception>
 #    include <memory>
-#    include <mutex>
 #    include <ranges>
 #    include <span>
 #    include <type_traits>
@@ -761,12 +760,10 @@ namespace experimental::execution
       template <class Range, class Pool>
       struct _state_base
       {
-        Range                                 range_;
-        Pool&                                 pool_;
-        std::mutex                            start_mutex_{};
-        bool                                  has_started_{false};
-        __intrusive_queue<&_task_base::next_> tasks_{};
-        std::size_t                           tasks_size_{};
+        Range                      range_;
+        Pool&                      pool_;
+        _task_base                 started_sentinel_{};
+        __std::atomic<_task_base*> pending_{nullptr};
         // Keep start alive until all children have been started and enqueued.
         __std::atomic<std::size_t> countdown_{std::ranges::size(range_) + 1};
       };
@@ -796,17 +793,20 @@ namespace experimental::execution
 
         void start() & noexcept
         {
-          std::unique_lock lock{parent_->start_mutex_};
-          if (!parent_->has_started_)
+          auto* const sentinel = &parent_->started_sentinel_;
+          auto*       head     = parent_->pending_.load(__std::memory_order_relaxed);
+          while (head != sentinel)
           {
-            parent_->tasks_.push_back(static_cast<_task_base*>(this));
-            parent_->tasks_size_ += 1;
+            this->next_ = head;
+            if (parent_->pending_.compare_exchange_weak(head,
+                                                        static_cast<_task_base*>(this),
+                                                        __std::memory_order_release,
+                                                        __std::memory_order_relaxed))
+            {
+              return;
+            }
           }
-          else
-          {
-            lock.unlock();
-            thread_pool_access::enqueue(parent_->pool_, static_cast<_task_base*>(this));
-          }
+          thread_pool_access::enqueue(parent_->pool_, static_cast<_task_base*>(this));
         }
 
        private:
@@ -946,10 +946,7 @@ namespace experimental::execution
               STDEXEC::start(items_[i].__get());
             }
 
-            std::unique_lock lock{this->start_mutex_};
-            this->pool_.bulk_enqueue(remote_queue, std::move(this->tasks_), this->tasks_size_);
-            this->tasks_size_ = 0;
-            lock.unlock();
+            _flush_pending(remote_queue, nullptr);
             i0 += chunk_size;
           }
 
@@ -958,11 +955,7 @@ namespace experimental::execution
             STDEXEC::start(items_[i].__get());
           }
 
-          {
-            std::unique_lock lock{this->start_mutex_};
-            this->has_started_ = true;
-            this->pool_.bulk_enqueue(remote_queue, std::move(this->tasks_), this->tasks_size_);
-          }
+          _flush_pending(remote_queue, &this->started_sentinel_);
           if (this->countdown_.fetch_sub(1, __std::memory_order_acq_rel) == 1)
           {
             STDEXEC::set_value(std::move(this->rcvr_));
@@ -970,6 +963,25 @@ namespace experimental::execution
         }
 
        private:
+        template <class RemoteQueue>
+        void _flush_pending(RemoteQueue& remote_queue, _task_base* replacement) noexcept
+        {
+          _task_base* head = this->pending_.exchange(replacement, __std::memory_order_acquire);
+          if (head == nullptr)
+          {
+            return;
+          }
+          __intrusive_queue<&_task_base::next_> tasks{};
+          std::size_t                           tasks_size = 0;
+          while (head != nullptr)
+          {
+            _task_base* next = head->next_;
+            tasks.push_front(head);
+            ++tasks_size;
+            head = next;
+          }
+          this->pool_.bulk_enqueue(remote_queue, std::move(tasks), tasks_size);
+        }
         using allocator_t     = _allocator_of_t<Receiver const &>;
         using item_sender_t   = _item_sender<Range, Pool>;
         using next_sender_t   = next_sender_of_t<Receiver, item_sender_t>;

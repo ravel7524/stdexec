@@ -336,6 +336,70 @@ TEST_CASE("schedule_all on static_thread_pool handles ranges smaller than availa
   CHECK(count.load(std::memory_order_relaxed) == range_size);
   CHECK(sum.load(std::memory_order_relaxed) == 3);
 }
+
+namespace
+{
+  struct async_set_next_receiver
+  {
+    using receiver_concept = ex::receiver_tag;
+    exec::static_thread_pool* starter;
+    std::atomic<int>*         sum;
+    std::atomic<int>*         count;
+    std::latch*               done;
+
+    template <ex::sender Item>
+    auto set_next(Item&& item) & noexcept
+    {
+      return ex::starts_on(starter->get_scheduler(), static_cast<Item&&>(item))
+           | ex::then(
+               [s = sum, c = count](int v) noexcept
+               {
+                 s->fetch_add(v, std::memory_order_relaxed);
+                 c->fetch_add(1, std::memory_order_relaxed);
+               });
+    }
+
+    void set_value() noexcept
+    {
+      done->count_down();
+    }
+
+    void set_error(std::exception_ptr) noexcept
+    {
+      done->count_down();
+    }
+
+    void set_stopped() noexcept
+    {
+      done->count_down();
+    }
+
+    [[nodiscard]]
+    auto get_env() const noexcept -> ex::env<>
+    {
+      return {};
+    }
+  };
+}  // namespace
+
+TEST_CASE("schedule_all handles concurrent async item starts from another pool",
+          "[types][static_thread_pool]")
+{
+  constexpr int            n = 256;
+  exec::static_thread_pool pool{4};
+  exec::static_thread_pool starter_pool{2};
+  std::atomic<int>         sum{0};
+  std::atomic<int>         count{0};
+  std::latch               done{1};
+  auto op = exec::subscribe(exec::schedule_all(pool, std::views::iota(1, n + 1)),
+                            async_set_next_receiver{&starter_pool, &sum, &count, &done});
+  ex::start(op);
+  done.wait();
+
+  CHECK(count.load(std::memory_order_relaxed) == n);
+  CHECK(sum.load(std::memory_order_relaxed) == (n * (n + 1)) / 2);
+}
+
 TEST_CASE("bulk on static_thread_pool executes on multiple threads, take 2",
           "[types][static_thread_pool]")
 {
