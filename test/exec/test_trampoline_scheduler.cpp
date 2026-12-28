@@ -20,6 +20,7 @@
 #include "../test_common/retry.hpp"
 
 #include <memory>
+#include <optional>
 #include <test_common/catch2.hpp>
 
 namespace ex = STDEXEC;
@@ -82,6 +83,137 @@ namespace
     exec::trampoline_scheduler sched;
     auto                       recurse_deeply = retry(ex::on(sched, fails_alot{}));
     ex::sync_wait(std::move(recurse_deeply));
+  }
+
+  template <class Fn>
+  struct inline_fn_receiver
+  {
+    using receiver_concept = ex::receiver_tag;
+    Fn fn_;
+
+    void set_value() && noexcept
+    {
+      fn_();
+    }
+
+    void set_error(auto&&) && noexcept {}
+    void set_stopped() && noexcept {}
+  };
+
+  TEST_CASE("trampoline_scheduler initializes origin frame and enforces recursion limits",
+            "[schedulers][trampoline_scheduler]")
+  {
+    // First recursive schedule from the origin frame should run inline when within limits.
+    {
+      exec::trampoline_scheduler sched{16, 65536};
+      bool                       active      = false;
+      bool                       seen_active = false;
+      int                        ran         = 0;
+
+      auto inner_fn = [&]() noexcept
+      {
+        seen_active = active;
+        ++ran;
+      };
+      using inner_op_t = ex::connect_result_t<ex::schedule_result_t<exec::trampoline_scheduler>,
+                                              inline_fn_receiver<decltype(inner_fn)>>;
+      std::optional<inner_op_t> inner_op;
+
+      auto outer_fn = [&]() noexcept
+      {
+        active = true;
+        inner_op.emplace(
+          ex::connect(ex::schedule(sched), inline_fn_receiver<decltype(inner_fn)>{inner_fn}));
+        ex::start(*inner_op);
+        active = false;
+      };
+      auto outer_op = ex::connect(ex::schedule(sched),
+                                  inline_fn_receiver<decltype(outer_fn)>{outer_fn});
+      ex::start(outer_op);
+
+      CHECK(ran == 1);
+      CHECK(seen_active);
+    }
+
+    // max_recursion_depth = 2 inlines step 2 and defers step 3 to __drain().
+    {
+      exec::trampoline_scheduler sched{2, 65536};
+      bool                       active1 = false;
+      bool                       active2 = false;
+      bool                       seen2   = false;
+      bool                       seen3   = true;
+      int                        ran2    = 0;
+      int                        ran3    = 0;
+
+      auto fn3 = [&]() noexcept
+      {
+        seen3 = active2;
+        ++ran3;
+      };
+      using op3_t = ex::connect_result_t<ex::schedule_result_t<exec::trampoline_scheduler>,
+                                         inline_fn_receiver<decltype(fn3)>>;
+      std::optional<op3_t> op3;
+
+      auto fn2 = [&]() noexcept
+      {
+        seen2 = active1;
+        ++ran2;
+        active2 = true;
+        op3.emplace(ex::connect(ex::schedule(sched), inline_fn_receiver<decltype(fn3)>{fn3}));
+        ex::start(*op3);
+        active2 = false;
+      };
+      using op2_t = ex::connect_result_t<ex::schedule_result_t<exec::trampoline_scheduler>,
+                                         inline_fn_receiver<decltype(fn2)>>;
+      std::optional<op2_t> op2;
+
+      auto fn1 = [&]() noexcept
+      {
+        active1 = true;
+        op2.emplace(ex::connect(ex::schedule(sched), inline_fn_receiver<decltype(fn2)>{fn2}));
+        ex::start(*op2);
+        active1 = false;
+      };
+      auto op1 = ex::connect(ex::schedule(sched), inline_fn_receiver<decltype(fn1)>{fn1});
+      ex::start(op1);
+
+      CHECK(ran2 == 1);
+      CHECK(seen2);
+      CHECK(ran3 == 1);
+      CHECK_FALSE(seen3);
+    }
+
+    // max_recursion_size = 0 forces deferral even when depth allows recursion.
+    {
+      exec::trampoline_scheduler sched{16, 0};
+      bool                       active      = false;
+      bool                       seen_active = true;
+      int                        ran         = 0;
+
+      auto inner_fn = [&]() noexcept
+      {
+        seen_active = active;
+        ++ran;
+      };
+      using inner_op_t = ex::connect_result_t<ex::schedule_result_t<exec::trampoline_scheduler>,
+                                              inline_fn_receiver<decltype(inner_fn)>>;
+      std::optional<inner_op_t> inner_op;
+
+      auto outer_fn = [&]() noexcept
+      {
+        active = true;
+        inner_op.emplace(
+          ex::connect(ex::schedule(sched), inline_fn_receiver<decltype(inner_fn)>{inner_fn}));
+        ex::start(*inner_op);
+        active = false;
+      };
+      auto outer_op = ex::connect(ex::schedule(sched),
+                                  inline_fn_receiver<decltype(outer_fn)>{outer_fn});
+      ex::start(outer_op);
+
+      CHECK(ran == 1);
+      CHECK_FALSE(seen_active);
+    }
   }
 
 }  // namespace

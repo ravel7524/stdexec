@@ -34,6 +34,7 @@ import stdexec;
 
 #  if !STDEXEC_USE_MODULES()
 #    include <cstddef>
+#    include <cstdint>
 #    include <utility>
 #  endif
 
@@ -72,10 +73,10 @@ namespace experimental::execution
       std::size_t const __max_recursion_depth_;
 
       // track state of origin schedule frame
-      std::intptr_t __recursion_origin_ = 0;
-      std::size_t   __recursion_depth_  = 1;
-      _Operation*   __head_             = nullptr;
-      _Operation*   __tail_             = nullptr;
+      std::uintptr_t __recursion_origin_ = 0;
+      std::size_t    __recursion_depth_  = 1;
+      _Operation*    __head_             = nullptr;
+      _Operation*    __tail_             = nullptr;
     };
 
     struct __attrs
@@ -160,6 +161,7 @@ namespace experimental::execution
           {
             // origin schedule frame on this thread
             __state<__opstate_base> __state{__max_recursion_depth_, __max_recursion_size_};
+            __state.__recursion_origin_ = reinterpret_cast<std::uintptr_t>(&__current_state);
             __execute();
             __state.__drain();
           }
@@ -168,8 +170,11 @@ namespace experimental::execution
             // recursive schedule frame on this thread
 
             // calculate stack consumption for this schedule
-            std::size_t __current_size = std::abs(reinterpret_cast<std::intptr_t>(&__current_state)
-                                                  - __current_state->__recursion_origin_);
+            auto const  __current_addr = reinterpret_cast<std::uintptr_t>(&__current_state);
+            auto const  __origin_addr  = __current_state->__recursion_origin_;
+            std::size_t __current_size = static_cast<std::size_t>(
+              __current_addr >= __origin_addr ? (__current_addr - __origin_addr)
+                                              : (__origin_addr - __current_addr));
 
             if (__current_size < __current_state->__max_recursion_size_
                 && __current_state->__recursion_depth_ < __current_state->__max_recursion_depth_)
@@ -334,7 +339,7 @@ namespace experimental::execution
         }
 
         // reset the origin schedule frame state
-        __recursion_origin_ = reinterpret_cast<std::intptr_t>(&__op);
+        __recursion_origin_ = reinterpret_cast<std::uintptr_t>(&__op);
         __recursion_depth_  = 1;
 
         __op->__execute();
